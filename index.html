@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Dodge Infinity</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; }
+html, body { width: 100%; height: 100%; background: #000; overflow: hidden; }
+#gc { display: block; position: fixed; inset: 0; }
+#ui {
+  position: fixed; top: 0; left: 0; right: 0;
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 14px 18px; pointer-events: none;
+  font-family: 'Courier New', monospace;
+}
+#score-display { color: #fff; font-size: 22px; font-weight: 700; letter-spacing: 2px; }
+#speed-display { color: #aaa; font-size: 13px; letter-spacing: 1px; }
+#best-display { color: #666; font-size: 11px; letter-spacing: 2px; margin-top: 2px; }
+#lives { display: flex; gap: 6px; }
+.heart { font-size: 18px; }
+#overlay {
+  position: fixed; inset: 0;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  background: rgba(0,0,0,0.88);
+  font-family: 'Courier New', monospace; color: #fff; text-align: center; padding: 20px;
+}
+#overlay h1 { font-size: 38px; font-weight: 900; letter-spacing: 6px; text-transform: uppercase; margin-bottom: 8px; }
+#overlay .sub { font-size: 13px; color: #666; letter-spacing: 3px; margin-bottom: 40px; }
+#overlay .instruction { font-size: 14px; color: #aaa; letter-spacing: 1px; margin-bottom: 20px; line-height: 1.9; }
+#overlay .final-score { font-size: 52px; font-weight: 900; margin: 10px 0 4px; }
+#overlay .score-label { font-size: 12px; color: #555; letter-spacing: 4px; margin-bottom: 8px; }
+#overlay .best { font-size: 12px; color: #888; letter-spacing: 2px; margin-bottom: 28px; }
+.btn {
+  background: #fff; color: #000; border: none; padding: 16px 48px;
+  font-family: 'Courier New', monospace; font-size: 15px; font-weight: 700;
+  letter-spacing: 3px; cursor: pointer; border-radius: 2px; margin-top: 8px;
+}
+.btn:active { transform: scale(0.97); }
+#hold-hint {
+  position: fixed; bottom: 28px; left: 0; right: 0; text-align: center;
+  font-family: 'Courier New', monospace; font-size: 12px; color: #555; letter-spacing: 2px;
+  pointer-events: none;
+}
+.hidden { display: none !important; }
+</style>
+</head>
+<body>
+
+<canvas id="gc"></canvas>
+
+<div id="ui">
+  <div>
+    <div id="score-display">0</div>
+    <div id="best-display">BEST 0</div>
+  </div>
+  <div id="lives"></div>
+  <div id="speed-display">SPEED 1.0x</div>
+</div>
+<div id="hold-hint" class="hidden">HOLD &amp; DRAG THE BALL TO MOVE</div>
+
+<div id="overlay">
+  <h1>DODGE</h1>
+  <div class="sub">INFINITY</div>
+  <div class="instruction">
+    Hold your finger on the ball<br>
+    Drag to dodge the obstacles<br>
+    It starts slow and gets faster over time<br>
+    Collect green balls to heal
+  </div>
+  <button class="btn" id="start-btn">TAP TO START</button>
+</div>
+
+<script>
+const canvas = document.getElementById('gc');
+const ctx = canvas.getContext('2d');
+const overlay = document.getElementById('overlay');
+const scoreEl = document.getElementById('score-display');
+const bestEl = document.getElementById('best-display');
+const speedEl = document.getElementById('speed-display');
+const livesEl = document.getElementById('lives');
+const holdHint = document.getElementById('hold-hint');
+
+let W, H, dpr;
+function resize() {
+  dpr = window.devicePixelRatio || 1;
+  W = window.innerWidth;
+  H = window.innerHeight;
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (state !== 'playing') draw();
+}
+
+const BALL_R = 18;
+const OBS_SPEED_BASE = 203;   // px/sec at the very start (slow)
+const RAMP = 0.026;           // speed increase per second (gradual, never stops)
+const ROW_SPACING = 330;      // vertical distance between obstacle rows
+const MAX_LIVES = 3;
+
+let state = 'menu';
+let ball, obstacles = [], score = 0, lives = 3, elapsed = 0, speedMult = 1;
+let lastTime = null, holding = false, spawnDist = 0, particles = [];
+let pickups = [], healTimer = 0, popups = [], lastGapX = 0;
+let best = 0;
+try { best = parseInt(localStorage.getItem('dodgeBest') || '0', 10) || 0; } catch (e) {}
+bestEl.textContent = 'BEST ' + best;
+
+function initGame() {
+  ball = { x: W / 2, y: H * 0.72, tx: W / 2, ty: H * 0.72, glowing: false };
+  obstacles = [];
+  particles = [];
+  score = 0; lives = MAX_LIVES; elapsed = 0; speedMult = 1;
+  lastTime = null; holding = false; spawnDist = ROW_SPACING * 0.5;
+  pickups = []; popups = []; healTimer = 0; lastGapX = W / 2;
+  updateLives();
+}
+
+function updateLives() {
+  livesEl.innerHTML = '';
+  for (let i = 0; i < 3; i++) {
+    const h = document.createElement('span');
+    h.className = 'heart';
+    h.textContent = i < lives ? '●' : '○';
+    h.style.color = i < lives ? '#ff4444' : '#333';
+    livesEl.appendChild(h);
+  }
+}
+
+function spawnObstacle() {
+  // walls only for the first 12s, then other obstacle types join in
+  let type = 'wall';
+  if (elapsed > 12) {
+    const r = Math.random();
+    type = r < 0.6 ? 'wall' : r < 0.8 ? 'zigzag' : 'pulse';
+  }
+
+  if (type === 'zigzag') {
+    obstacles.push({ type: 'zigzag', x: Math.random() * (W - 120) + 60, y: -30, phase: Math.random() * Math.PI * 2, color: '#ff6b35' });
+  } else if (type === 'pulse') {
+    obstacles.push({ type: 'pulse', x: Math.random() * (W - 160) + 80, y: -40, r: 18, baseR: 18, phase: 0, color: '#aa44ff' });
+  } else {
+    // wide, forgiving gap (about 5 ball-widths early on, shrinking slightly over time)
+    const shrink = Math.min(40, elapsed * 0.5);
+    const gap = Math.min(W - 30, 215 - shrink + Math.random() * 30);
+    // gap only shifts a reasonable distance from the last one so it is always reachable
+    let gapX = lastGapX - gap / 2 + (Math.random() - 0.5) * W * 0.55;
+    gapX = Math.max(0, Math.min(W - gap, gapX));
+    lastGapX = gapX + gap / 2;
+    obstacles.push({ type: 'wall', x: 0, y: -20, w: gapX, h: 20, color: '#00ccff' });
+    obstacles.push({ type: 'wall', x: gapX + gap, y: -20, w: W - gapX - gap, h: 20, color: '#00ccff' });
+  }
+}
+
+function spawnPickup() {
+  const baseX = 60 + Math.random() * (W - 120);
+  pickups.push({ x: baseX, baseX, y: -30, phase: Math.random() * Math.PI * 2, r: 14 });
+}
+
+function addPopup(x, y, text, color) {
+  popups.push({ x, y, text, color, life: 1 });
+}
+
+function addParticles(x, y, color) {
+  for (let i = 0; i < 12; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const s = 60 + Math.random() * 120;
+    particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, r: 3 + Math.random() * 4, life: 1, color });
+  }
+}
+
+function dist(ax, ay, bx, by) { return Math.hypot(ax - bx, ay - by); }
+
+function checkCollisions() {
+  for (const obs of obstacles) {
+    let hit = false;
+    if (obs.type === 'wall') {
+      hit = ball.x + BALL_R > obs.x && ball.x - BALL_R < obs.x + obs.w &&
+            ball.y + BALL_R > obs.y && ball.y - BALL_R < obs.y + obs.h;
+    } else if (obs.type === 'zigzag') {
+      hit = dist(ball.x, ball.y, obs.x, obs.y) < BALL_R + 16;
+    } else if (obs.type === 'pulse') {
+      hit = dist(ball.x, ball.y, obs.x, obs.y) < BALL_R + obs.r;
+    }
+    if (hit) {
+      addParticles(ball.x, ball.y, '#ff4444');
+      // remove the wall pair so one crash doesn't cost two lives
+      if (obs.type === 'wall') obstacles.forEach(o => { if (o.type === 'wall' && Math.abs(o.y - obs.y) < 1) o.dead = true; });
+      obs.dead = true;
+      lives--;
+      updateLives();
+      ball.glowing = true;
+      setTimeout(() => { if (ball) ball.glowing = false; }, 600);
+      if (lives <= 0) { state = 'dead'; showGameOver(); }
+      return;
+    }
+  }
+}
+
+function showGameOver() {
+  score = Math.floor(score);
+  if (score > best) {
+    best = score;
+    try { localStorage.setItem('dodgeBest', String(best)); } catch (e) {}
+  }
+  bestEl.textContent = 'BEST ' + best;
+  overlay.classList.remove('hidden');
+  overlay.innerHTML = `
+    <h1>GAME<br>OVER</h1>
+    <div class="final-score">${Math.floor(score)}</div>
+    <div class="score-label">SCORE</div>
+    <div class="best">BEST ${best}</div>
+    <button class="btn" id="again-btn">PLAY AGAIN</button>
+  `;
+  document.getElementById('again-btn').addEventListener('click', startGame);
+}
+
+function startGame() {
+  overlay.classList.add('hidden');
+  holdHint.classList.remove('hidden');
+  setTimeout(() => holdHint.classList.add('hidden'), 3000);
+  initGame();
+  state = 'playing';
+  requestAnimationFrame(loop);
+}
+
+function loop(ts) {
+  if (state !== 'playing') return;
+  if (!lastTime) lastTime = ts;
+  const dt = Math.min((ts - lastTime) / 1000, 0.05);
+  lastTime = ts;
+
+  elapsed += dt;
+  speedMult = 1 + elapsed * RAMP;           // starts slow, keeps getting faster forever
+  score += dt * 10 * speedMult;
+  scoreEl.textContent = Math.floor(score);
+  speedEl.textContent = 'SPEED ' + speedMult.toFixed(1) + 'x';
+
+  const obsSpeed = OBS_SPEED_BASE * speedMult;
+
+  // rows are spaced by distance, so the gap between obstacles stays comfortable at any speed
+  spawnDist += obsSpeed * dt;
+  if (spawnDist >= ROW_SPACING) { spawnObstacle(); spawnDist = 0; }
+
+  // green health balls only appear when you are hurt
+  if (lives < MAX_LIVES) {
+    healTimer += dt;
+    if (healTimer > 6 && pickups.length === 0) { spawnPickup(); healTimer = 0; }
+  } else {
+    healTimer = 0;
+  }
+
+  ball.x += (ball.tx - ball.x) * 0.22;
+  ball.y += (ball.ty - ball.y) * 0.22;
+  ball.x = Math.max(BALL_R, Math.min(W - BALL_R, ball.x));
+  ball.y = Math.max(BALL_R + 60, Math.min(H - BALL_R, ball.y));
+
+  for (const o of obstacles) {
+    o.y += obsSpeed * dt;
+    if (o.type === 'zigzag') {
+      o.phase += dt * 3;
+      o.x += Math.sin(o.phase) * 70 * dt;
+      o.x = Math.max(20, Math.min(W - 20, o.x));
+    }
+    if (o.type === 'pulse') {
+      o.phase += dt * 3;
+      o.r = o.baseR + Math.sin(o.phase) * 5;
+    }
+  }
+
+  // floating green health balls drift side to side while slowly sinking
+  for (const h of pickups) {
+    h.phase += dt * 2;
+    h.y += obsSpeed * 0.55 * dt;
+    h.x = h.baseX + Math.sin(h.phase) * 45;
+    h.x = Math.max(h.r, Math.min(W - h.r, h.x));
+    if (dist(ball.x, ball.y, h.x, h.y) < BALL_R + h.r + 6) {
+      h.dead = true;
+      if (lives < MAX_LIVES) { lives++; updateLives(); }
+      addParticles(h.x, h.y, '#2ee66b');
+      addPopup(h.x, h.y - 20, '+1', '#2ee66b');
+    }
+  }
+  for (const p of popups) { p.y -= 40 * dt; p.life -= dt * 1.2; }
+  for (const p of particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 200 * dt; p.life -= dt * 2.5; }
+
+  obstacles = obstacles.filter(o => !o.dead && o.y < H + 100);
+  pickups = pickups.filter(h => !h.dead && h.y < H + 50);
+  particles = particles.filter(p => p.life > 0);
+  popups = popups.filter(p => p.life > 0);
+
+  checkCollisions();
+  draw();
+  if (state === 'playing') requestAnimationFrame(loop);
+}
+
+let scrollY = 0;
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = '#080808';
+  ctx.fillRect(0, 0, W, H);
+
+  // moving lane lines give a sense of forward motion
+  scrollY = (scrollY + 4 * speedMult) % 60;
+  ctx.strokeStyle = 'rgba(255,255,255,0.05)';
+  ctx.lineWidth = 1;
+  for (let i = 1; i < 6; i++) {
+    const x = (i / 6) * W;
+    ctx.beginPath(); ctx.setLineDash([20, 40]); ctx.lineDashOffset = -scrollY;
+    ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
+  }
+  ctx.setLineDash([]);
+
+  for (const o of obstacles) {
+    ctx.save();
+    ctx.shadowColor = o.color; ctx.shadowBlur = 14; ctx.fillStyle = o.color;
+    if (o.type === 'wall') {
+      ctx.fillRect(o.x, o.y, o.w, o.h);
+    } else if (o.type === 'zigzag') {
+      ctx.beginPath();
+      ctx.moveTo(o.x, o.y - 18); ctx.lineTo(o.x + 18, o.y + 18); ctx.lineTo(o.x - 18, o.y + 18);
+      ctx.closePath(); ctx.fill();
+    } else {
+      ctx.beginPath(); ctx.arc(o.x, o.y, o.r, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  for (const h of pickups) {
+    const pulse = 1 + Math.sin(h.phase * 2) * 0.12;
+    ctx.save();
+    ctx.shadowColor = '#2ee66b'; ctx.shadowBlur = 22; ctx.fillStyle = '#2ee66b';
+    ctx.beginPath(); ctx.arc(h.x, h.y, h.r * pulse, 0, Math.PI * 2); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.fillRect(h.x - 1.5, h.y - 6, 3, 12);
+    ctx.fillRect(h.x - 6, h.y - 1.5, 12, 3);
+    ctx.restore();
+  }
+
+  for (const p of popups) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(p.life, 0);
+    ctx.fillStyle = p.color;
+    ctx.font = 'bold 22px "Courier New", monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(p.text, p.x, p.y);
+    ctx.restore();
+  }
+
+  for (const p of particles) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(p.life, 0);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r * Math.max(p.life, 0), 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+
+  if (ball) {
+    const c = ball.glowing ? '#ff4444' : '#ffffff';
+    ctx.save();
+    ctx.shadowColor = c; ctx.shadowBlur = ball.glowing ? 30 : 18;
+    ctx.fillStyle = c;
+    ctx.beginPath(); ctx.arc(ball.x, ball.y, BALL_R, 0, Math.PI * 2); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    ctx.beginPath(); ctx.arc(ball.x - 5, ball.y - 5, BALL_R * 0.55, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+    ctx.beginPath(); ctx.arc(ball.x - 6, ball.y - 6, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+}
+
+function getPos(e) {
+  const t = e.touches && e.touches.length ? e.touches[0] : e;
+  return { x: t.clientX, y: t.clientY };
+}
+function onDown(e) {
+  e.preventDefault();
+  if (state !== 'playing') return;
+  const p = getPos(e);
+  if (dist(p.x, p.y, ball.x, ball.y) < BALL_R * 3.5) { holding = true; ball.tx = p.x; ball.ty = p.y; }
+}
+function onMove(e) {
+  if (!holding || state !== 'playing') return;
+  e.preventDefault();
+  const p = getPos(e);
+  ball.tx = p.x; ball.ty = p.y;
+}
+function onUp(e) { holding = false; }
+
+canvas.addEventListener('touchstart', onDown, { passive: false });
+canvas.addEventListener('touchmove', onMove, { passive: false });
+canvas.addEventListener('touchend', onUp);
+canvas.addEventListener('touchcancel', onUp);
+canvas.addEventListener('mousedown', onDown);
+window.addEventListener('mousemove', onMove);
+window.addEventListener('mouseup', onUp);
+
+document.getElementById('start-btn').addEventListener('click', startGame);
+window.addEventListener('resize', resize);
+resize();
+</script>
+</body>
+</html>
